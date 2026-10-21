@@ -32,8 +32,8 @@ jobs:
         run: |
           RUST_VER=$(rustc -vV | grep '^release:' | cut -d' ' -f2)
           echo "RUST_VER=$RUST_VER" >> $GITHUB_ENV
-          git clone --depth 1 --branch $RUST_VER https://github.com/rust-lang/rust.git rust-src-repo || \
-          git clone --depth 1 https://github.com/rust-lang/rust.git rust-src-repo
+          git clone --branch "$RUST_VER" --recurse-submodules \
+            https://github.com/rust-lang/rust.git rust-src-repo
 
       - name: Prepare iOS target JSON
         run: |
