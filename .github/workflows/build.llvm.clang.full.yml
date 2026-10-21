@@ -1,4 +1,4 @@
-name: Build LLVM for Jailbreak iOS (Full)
+name: Build LLVM/Clang for Jailbreak iOS (Full)
 
 on:
   workflow_dispatch:

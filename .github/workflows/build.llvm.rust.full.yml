@@ -1,0 +1,213 @@
+name: Build Rust for Jailbreak iOS (Full)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rust_version:
+        required: false
+        default: 'stable'
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      TARGET: arm64-apple-ios16.5
+      DEPLOYMENT_TARGET: '16.5'
+
+    steps:
+      - name: Clone iOS SDK
+        run: |
+          git clone https://github.com/xybp888/iOS-SDKs.git
+          echo "IOS_SDKROOT=$(pwd)/iOS-SDKs/iPhoneOS16.5.sdk" >> $GITHUB_ENV
+
+      - name: Install Rust toolchain (host)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add rust-src
+          rustc -Vv
+          cargo -V
+
+      - name: Clone Rust source
+        run: |
+          RUST_VER=$(rustc -vV | grep '^release:' | cut -d' ' -f2)
+          echo "RUST_VER=$RUST_VER" >> $GITHUB_ENV
+          git clone --depth 1 --branch $RUST_VER https://github.com/rust-lang/rust.git rust-src-repo || \
+          git clone --depth 1 https://github.com/rust-lang/rust.git rust-src-repo
+
+      - name: Prepare iOS target JSON
+        run: |
+          mkdir -p rust-targets
+          cat > rust-targets/arm64-apple-ios16.5.json << 'EOF'
+          {
+            "llvm-target": "arm64-apple-ios16.5",
+            "data-layout": "e-m:o-i64:64-i128:128-n32:64-S128",
+            "arch": "aarch64",
+            "target-endian": "little",
+            "target-pointer-width": "64",
+            "target-c-int-width": "32",
+            "os": "ios",
+            "env": "",
+            "vendor": "apple",
+            "linker": "clang",
+            "linker-flavor": "ld64.lld",
+            "linker-is-gnu": false,
+            "lld-flavor": "darwin",
+            "panic-strategy": "abort",
+            "abi": "aapcs",
+            "dynamic-linking": true,
+            "max-atomic-width": 128,
+            "exe-suffix": "",
+            "executables": true,
+            "has-rpath": true,
+            "is-builtin": false,
+            "is-like-msvc": false,
+            "is-like-windows": false,
+            "is-like-ios": true,
+            "pre-link-args": {
+              "ld64.lld": ["-ios_version_min", "16.5", "-arch", "arm64"]
+            },
+            "post-link-args": {
+              "ld64.lld": ["-lc++", "-lSystem"]
+            },
+            "position-independent-executables": true,
+            "requires-uwtable": true,
+            "eh-frame-header": false,
+            "emit-debug-gdb-scripts": false,
+            "frame-pointer": "non-leaf",
+            "relocation-model": "pic",
+            "code-model": "small",
+            "tls-model": "local-exec",
+            "function-sections": true,
+            "default-hidden-visibility": true,
+            "supports-stack-protector": true,
+            "crt-objects-fallback": "false",
+            "linker-is-cc": true
+          }
+          EOF
+          cat rust-targets/arm64-apple-ios16.5.json
+
+      - name: Configure Rust build for iOS
+        run: |
+          cat > rust-config.toml << EOF
+          [build]
+          build = "aarch64-apple-darwin"
+          target = ["arm64-apple-ios16.5"]
+          host = ["aarch64-apple-darwin"]
+
+          [target.arm64-apple-ios16.5]
+          ar = "${{ github.workspace }}/build-native/bin/llvm-ar"
+          linker = "clang"
+          rustflags = ["-C", "link-arg=-isysroot", "-C", "link-arg=$IOS_SDKROOT", "-C", "link-arg=-miphoneos-version-min=16.5"]
+
+          [llvm]
+          download-ci-llvm = false
+
+          [rust]
+          download-rustc = false
+          lto = "thin"
+          optimize = true
+          debug-assertions = false
+          codegen-units = 16
+
+          [install]
+          prefix = "${{ github.workspace }}/rust-install"
+          EOF
+          cat rust-config.toml
+
+      - name: Build Native TableGen and LLVM tools
+        run: |
+          cd rust-src-repo
+          mkdir -p ../build-native
+          cd ../build-native
+          MACOS_SDK=$(xcrun --sdk macosx --show-sdk-path)
+          cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_SYSROOT="$MACOS_SDK" \
+            -DLLVM_TARGETS_TO_BUILD="AArch64" \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_BUILD_LLVM_DYLIB=OFF \
+            -DLLVM_LINK_LLVM_DYLIB=OFF \
+            ../rust-src-repo/src/llvm-project/llvm
+          ninja -j$(sysctl -n hw.ncpu) \
+            llvm-tblgen clang-tblgen llvm-config \
+            llvm-ar llvm-ranlib llvm-strip llvm-objcopy \
+            llvm-nm llvm-objdump llvm-size llvm-strings
+
+      - name: Build Rust std + compiler for iOS
+        env:
+          RUST_BACKTRACE: '1'
+          RUSTFLAGS: ''
+          CC: clang
+          CXX: clang++
+          CFLAGS: "-target arm64-apple-ios16.5 -isysroot $IOS_SDKROOT -miphoneos-version-min=16.5"
+          CXXFLAGS: "-target arm64-apple-ios16.5 -isysroot $IOS_SDKROOT -miphoneos-version-min=16.5 -stdlib=libc++"
+          AR: ${{ github.workspace }}/build-native/bin/llvm-ar
+          RANLIB: ${{ github.workspace }}/build-native/bin/llvm-ranlib
+        run: |
+          cd rust-src-repo
+          cp ../rust-config.toml config.toml
+          mkdir -p rust-targets
+          cp ../rust-targets/arm64-apple-ios16.5.json .
+          ls -la
+          ./x build --stage 2 \
+            --target arm64-apple-ios16.5 \
+            library/std library/core library/alloc \
+            library/compiler_builtins 2>&1 | tee build.log
+
+      - name: Copy iOS target into host sysroot
+        run: |
+          HOST_SYSROOT=$(rustc --print sysroot)
+          mkdir -p $HOST_SYSROOT/lib/rustlib/arm64-apple-ios16.5/lib
+          cp -r rust-src-repo/build/arm64-apple-ios16.5/stage2-std/arm64-apple-ios16.5/release/deps/* \
+                $HOST_SYSROOT/lib/rustlib/arm64-apple-ios16.5/lib/ || true
+          cp -r rust-src-repo/build/arm64-apple-ios16.5/stage2/lib/rustlib/arm64-apple-ios16.5/lib/* \
+                $HOST_SYSROOT/lib/rustlib/arm64-apple-ios16.5/lib/ || true
+
+      - name: Build rustc + cargo for iOS (optional, full toolchain)
+        run: |
+          cd rust-src-repo
+          ./x build --stage 2 \
+            --host aarch64-apple-darwin \
+            --target arm64-apple-ios16.5 \
+            compiler/rustc compiler/cargo compiler/rustdoc 2>&1 | tee compiler-build.log
+
+      - name: Package iOS Rust toolchain
+        run: |
+          mkdir -p package/var/jb/usr/lib/rust-main/bin \
+                   package/var/jb/usr/lib/rust-main/lib/rustlib/arm64-apple-ios16.5/lib
+
+          cp build-native/bin/llvm-ar \
+             build-native/bin/llvm-ranlib \
+             build-native/bin/llvm-strip \
+             build-native/bin/llvm-objcopy \
+             build-native/bin/llvm-nm \
+             build-native/bin/llvm-objdump \
+             build-native/bin/llvm-size \
+             build-native/bin/llvm-strings \
+             package/var/jb/usr/lib/rust-main/bin/ 2>/dev/null || true
+
+          cp -r rust-src-repo/build/arm64-apple-ios16.5/stage2-std/arm64-apple-ios16.5/release/deps/*.rlib \
+                package/var/jb/usr/lib/rust-main/lib/rustlib/arm64-apple-ios16.5/lib/ 2>/dev/null || true
+          cp -r rust-src-repo/build/arm64-apple-ios16.5/stage2-std/arm64-apple-ios16.5/release/deps/*.so \
+                package/var/jb/usr/lib/rust-main/lib/rustlib/arm64-apple-ios16.5/lib/ 2>/dev/null || true
+
+          if [ -d rust-src-repo/build/arm64-apple-ios16.5/stage2/bin ]; then
+            cp rust-src-repo/build/arm64-apple-ios16.5/stage2/bin/rustc \
+               rust-src-repo/build/arm64-apple-ios16.5/stage2/bin/rustdoc \
+               package/var/jb/usr/lib/rust-main/bin/ 2>/dev/null || true
+            cp rust-src-repo/build/arm64-apple-ios16.5/stage2/bin/cargo \
+               package/var/jb/usr/lib/rust-main/bin/ 2>/dev/null || true
+          fi
+
+          tar -czf rust-for-ios-full.tar.gz -C package .
+
+      - name: Upload Rust toolchain
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-for-ios-full
+          path: rust-for-ios-full.tar.gz

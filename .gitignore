@@ -1,3 +1,13 @@
-.git-pr/*
-Terminal
-term
+.idea
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.tfstate
+secrets/
+credentials.json
+*.secret
+.terraform/
+tmp/*
