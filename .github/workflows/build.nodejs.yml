@@ -1,0 +1,231 @@
+name: Build Node.js for Jailbroken iOS
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        required: true
+        type: string
+      arch:
+        required: false
+        type: string
+        default: arm64
+      ios_min:
+        required: false
+        type: string
+        default: '14.0'
+      source_ref:
+        description: 'git ref for upstream builds (tag/sha/branch); empty = use nodejs.org tarball'
+        required: false
+        type: string
+        default: ''
+      source_repo:
+        required: false
+        type: string
+        default: 'nodejs/node'
+      strip_intl:
+        required: false
+        type: string
+        default: 'true'
+    outputs:
+      deb_file:
+        value: ${{ jobs.build.outputs.deb_file }}
+      binary_file:
+        value: ${{ jobs.build.outputs.binary_file }}
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 240
+
+    outputs:
+      deb_file: ${{ steps.pack.outputs.deb_file }}
+      binary_file: ${{ steps.pack.outputs.binary_file }}
+
+    env:
+      NODE_VERSION: ${{ inputs.node_version }}
+      IOS_MIN: ${{ inputs.ios_min }}
+      TARGET_ARCH: ${{ inputs.arch }}
+      STRIP_INTL: ${{ inputs.strip_intl }}
+      SOURCE_REF: ${{ inputs.source_ref }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+      DEB_NAME: nodejs-ios
+      DEB_ARCH: iphoneos-arm64
+
+    steps:
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_15.2.app || sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+
+      - name: Install build deps
+        run: brew install autoconf automake libtool pkg-config ldid dpkg || true
+
+      - name: Export toolchain env
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "IOS_SDK=$SDK" >> $GITHUB_ENV
+          echo "IOS_CC=$(xcrun -f clang) -target ${TARGET_ARCH}-apple-ios${IOS_MIN} -isysroot $SDK" >> $GITHUB_ENV
+          echo "IOS_CXX=$(xcrun -f clang++) -target ${TARGET_ARCH}-apple-ios${IOS_MIN} -isysroot $SDK -stdlib=libc++" >> $GITHUB_ENV
+
+      - name: Checkout upstream ref
+        if: inputs.source_ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          path: node-src
+          fetch-depth: 1
+          submodules: false
+
+      - name: Download official tarball
+        if: inputs.source_ref == ''
+        run: |
+          curl -fsSLO https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}.tar.gz
+          curl -fsSLO https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt
+          grep "node-v${NODE_VERSION}.tar.gz" SHASUMS256.txt | shasum -a 256 -c -
+          mkdir node-src
+          tar xf node-v${NODE_VERSION}.tar.gz --strip-components=1 -C node-src
+
+      - name: Show source info
+        run: |
+          cd node-src
+          git rev-parse HEAD 2>/dev/null || echo "tarball source v${NODE_VERSION}"
+          git log -1 --oneline 2>/dev/null || true
+          grep -m1 NODE_MAJOR_VERSION src/node_version.h || true
+          grep -m1 NODE_VERSION_STRING src/node_version.h || true
+
+      - name: Apply iOS cross-compile patches
+        working-directory: node-src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, os
+          p = 'deps/uv/src/unix/thread.c'
+          if os.path.exists(p):
+              s = open(p).read()
+              s2 = re.sub(r'pthread_setname_np\((?!pthread_self)[^,]+,\s*([^)]+)\)',
+                          r'pthread_setname_np(pthread_self(), \1)', s)
+              if s2 != s:
+                  open(p, 'w').write(s2)
+                  print('patched thread.c')
+              else:
+                  print('thread.c: no change (already ok)')
+          PY
+
+          if [ -f deps/openssl/openssl/Configure ]; then
+            grep -q ios64-cross deps/openssl/openssl/Configure || echo "WARN: vendored OpenSSL lacks ios64-cross"
+          fi
+
+      - name: Write cross gypi
+        working-directory: node-src
+        run: |
+          cat > ios-cross.gypi <<'EOF'
+          {
+            'variables': {
+              'arch': 'arm64',
+              'openssl_no_asm': 1,
+              'node_shared': 'false',
+              'node_use_dtrace': 'false',
+              'node_use_etw': 'false',
+              'node_use_perfctr': 'false',
+            },
+            'target_defaults': {
+              'default_configuration': 'Release',
+              'cflags': ['-fPIC', '-DIOS'],
+              'defines': ['IOS=1', 'NODE_HAVE_IOS_OPENSSL=1'],
+            },
+          }
+          EOF
+
+      - name: Configure
+        working-directory: node-src
+        env:
+          CC: ${{ env.IOS_CC }}
+          CXX: ${{ env.IOS_CXX }}
+          CFLAGS: "-O2 -fPIC -DIOS"
+          LDFLAGS: "-target ${{ env.TARGET_ARCH }}-apple-ios${{ env.IOS_MIN }} -isysroot ${{ env.IOS_SDK }} -stdlib=libc++"
+        run: |
+          set -euo pipefail
+          EXTRA=""
+          [ "$STRIP_INTL" = "true" ] && EXTRA="$EXTRA --without-intl"
+          ./configure \
+            --dest-os=darwin --dest-cpu=${TARGET_ARCH} --cross-compiling \
+            --without-npm --without-dtrace --without-etw --without-perfctr \
+            --openssl-use-def-ca-store $EXTRA
+
+      - name: Build
+        working-directory: node-src
+        env:
+          CC: ${{ env.IOS_CC }}
+          CXX: ${{ env.IOS_CXX }}
+          CFLAGS: "-O2 -fPIC -DIOS"
+          LDFLAGS: "-target ${{ env.TARGET_ARCH }}-apple-ios${{ env.IOS_MIN }} -isysroot ${{ env.IOS_SDK }} -stdlib=libc++"
+        run: |
+          set -euo pipefail
+          JOBS=$(sysctl -n hw.ncpu); [ "$JOBS" -gt 4 ] && JOBS=4
+          make -j"$JOBS"
+
+      - name: Verify Mach-O
+        working-directory: node-src
+        run: |
+          file out/Release/node | tee /tmp/file.out
+          grep -qi "Mach-O.*arm64" /tmp/file.out
+
+      - name: Assemble deb
+        id: pack
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/debroot"
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/local/lib/node_modules" "$ROOT/usr/local/include"
+          cp "node-src/out/Release/node" "$ROOT/usr/bin/node"
+          chmod 755 "$ROOT/usr/bin/node"
+          cp -R "node-src/src" "$ROOT/usr/local/include/node_src" || true
+
+          if [ "${NODE_VERSION%%.*}" -ge 18 ]; then
+            curl -fsSL https://registry.npmjs.org/npm/-/npm-10.2.4.tgz -o /tmp/npm.tgz || true
+            if [ -s /tmp/npm.tgz ]; then
+              tar xzf /tmp/npm.tgz -C "$ROOT/usr/local/lib/node_modules"
+              mv "$ROOT/usr/local/lib/node_modules/package" "$ROOT/usr/local/lib/node_modules/npm"
+            fi
+          fi
+
+          cat > "$ROOT/DEBIAN/control" <<EOF
+          Package: ${DEB_NAME}
+          Version: ${NODE_VERSION}
+          Architecture: ${DEB_ARCH}
+          Maintainer: GitHub Actions <actions@github.com>
+          Section: net
+          Priority: optional
+          Depends: ca-certificates
+          Description: Node.js v${NODE_VERSION} (${TARGET_ARCH}) for jailbroken iOS
+          EOF
+
+          cat > "$ROOT/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          mkdir -p /usr/local/bin
+          ln -sf /usr/bin/node /usr/local/bin/node
+          [ -f /usr/local/lib/node_modules/npm/bin/npm-cli.js ] && \
+            ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+            chmod +x /usr/local/bin/npm
+          exit 0
+          EOF
+          chmod 755 "$ROOT/DEBIAN/postinst"
+
+          OUT="${DEB_NAME}_${NODE_VERSION}_${DEB_ARCH}.deb"
+          dpkg-deb -b "$ROOT" "$OUT"
+          echo "deb_file=$PWD/$OUT" >> $GITHUB_OUTPUT
+          echo "binary_file=$PWD/node-src/out/Release/node" >> $GITHUB_OUTPUT
+          ls -lh "$OUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-${{ env.NODE_VERSION }}-${{ env.TARGET_ARCH }}
+          path: |
+            ${{ steps.pack.outputs.deb_file }}
+            ${{ steps.pack.outputs.binary_file }}
+          if-no-files-found: error
+          retention-days: 14

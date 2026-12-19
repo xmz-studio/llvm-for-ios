@@ -1,0 +1,85 @@
+name: Node.js Upstream CI (Jailbroken iOS)
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'nodejs/node ref (branch/sha)'
+        default: 'main'
+        required: false
+      version:
+        description: 'Version label for artifact'
+        default: 'dev'
+        required: false
+
+concurrency:
+  group: upstream-ci-${{ github.event.inputs.ref || 'main' }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.gh.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      changed: ${{ steps.cache.outputs.changed }}
+    steps:
+      - name: Get latest nodejs/node main SHA
+        id: gh
+        run: |
+          SHA=$(curl -fsSL https://api.github.com/repos/nodejs/node/commits/main | jq -r .sha)
+          echo "sha=$SHA" >> $GITHUB_OUTPUT
+
+      - name: Compare with last built
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: last-built-sha.txt
+          key: last-built-sha-${{ steps.gh.outputs.sha }}
+          restore-keys: last-built-sha-
+
+      - name: Detect change
+        id: cache2
+        run: |
+          PREV=$(cat last-built-sha.txt 2>/dev/null || echo "")
+          if [ "$PREV" = "${{ steps.gh.outputs.sha }}" ]; then
+            echo "changed=false" >> $GITHUB_OUTPUT
+          else
+            echo "changed=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Extract node version
+        id: version
+        run: |
+          RAW=$(curl -fsSL "https://raw.githubusercontent.com/nodejs/node/main/src/node_version.h")
+          MAJ=$(echo "$RAW" | awk '/NODE_MAJOR_VERSION/{print $3}')
+          MIN=$(echo "$RAW" | awk '/NODE_MINOR_VERSION/{print $3}')
+          PAT=$(echo "$RAW" | awk '/NODE_PATCH_VERSION/{print $3}')
+          echo "version=${MAJ}.${MIN}.${PAT}-dev" >> $GITHUB_OUTPUT
+
+  build-upstream:
+    needs: resolve-upstream
+    if: needs.resolve-upstream.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/build-nodejs.yml
+    with:
+      node_version: ${{ needs.resolve-upstream.outputs.version }}
+      source_ref: ${{ github.event.inputs.ref || needs.resolve-upstream.outputs.sha }}
+      source_repo: nodejs/node
+      arch: arm64
+      ios_min: '14.0'
+
+  record-built:
+    needs: [resolve-upstream, build-upstream]
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Save last built SHA
+        run: echo "${{ needs.resolve-upstream.outputs.sha }}" > last-built-sha.txt
+
+      - name: Cache last built SHA
+        uses: actions/cache/save@v4
+        with:
+          path: last-built-sha.txt
+          key: last-built-sha-${{ needs.resolve-upstream.outputs.sha }}

@@ -1,0 +1,71 @@
+name: Node.js Release Tracker (Jailbroken iOS)
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: release-tracker
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.detect.outputs.versions }}
+      latest: ${{ steps.detect.outputs.latest }}
+    steps:
+      - name: Checkout repo (to run script)
+        uses: actions/checkout@v4
+
+      - name: Detect latest 6 stable releases
+        id: detect
+        run: |
+          set -euo pipefail
+          chmod +x scripts/detect-node-releases.sh
+          VERSIONS=$(./scripts/detect-node-releases.sh)
+          echo "versions=$VERSIONS" >> $GITHUB_OUTPUT
+          LATEST=$(echo "$VERSIONS" | jq -r '.[0]')
+          echo "latest=$LATEST" >> $GITHUB_OUTPUT
+          echo "Detected: $VERSIONS"
+
+  build-matrix:
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix:
+        node_version: ${{ fromJson(needs.discover.outputs.versions) }}
+    uses: ./.github/workflows/build-nodejs.yml
+    with:
+      node_version: ${{ matrix.node_version }}
+      arch: arm64
+      ios_min: '14.0'
+      source_ref: ''
+
+  publish:
+    needs: [discover, build-matrix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish / update rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-rolling
+          name: "Jailbroken iOS Rolling Builds"
+          body: |
+            Auto-built Node.js for jailbroken iOS.
+            Latest stable: **v${{ needs.discover.outputs.latest }}**
+            Included versions: ${{ needs.discover.outputs.versions }}
+            Generated: ${{ github.run_started_at }}
+          files: |
+            artifacts/**/*.deb
+            artifacts/**/node
+          prerelease: false
+          make_latest: false
