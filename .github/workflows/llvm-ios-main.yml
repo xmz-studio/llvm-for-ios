@@ -8,17 +8,46 @@ on:
   schedule:
     - cron: '0 2 * * *'
   workflow_dispatch:
+    inputs:
+      variants:
+        required: false
+        default: 'slim,full'
+        type: choice
+        options:
+          - 'slim,full'
+          - 'slim'
+          - 'full'
+      ios_sdk_name:
+        required: false
+        default: 'iPhoneOS16.5.sdk'
+      ios_deployment_target:
+        required: false
+        default: '14.0'
 
 concurrency:
   group: llvm-ios-main
   cancel-in-progress: true
 
 jobs:
+  prep:
+    runs-on: ubuntu-latest
+    outputs:
+      variants_json: ${{ steps.v.outputs.json }}
+    steps:
+      - id: v
+        run: |
+          RAW="${{ inputs.variants || 'slim,full' }}"
+          JSON=$(python3 -c 'import sys,json; print(json.dumps(sys.argv[1].split(",")))' "$RAW")
+          echo "json=$JSON" >> $GITHUB_OUTPUT
+          echo "variants=$JSON"
+
   build:
+    needs: prep
     uses: ./.github/workflows/llvm-ios-common.yml
     with:
       llvm_ref: "main"
       artifact_prefix: "llvm-ios-main"
       build_type: "MinSizeRel"
-      ios_sdk_name: "iPhoneOS16.5.sdk"
-      ios_deployment_target: "16.5"
+      ios_sdk_name: ${{ inputs.ios_sdk_name || 'iPhoneOS16.5.sdk' }}
+      ios_deployment_target: ${{ inputs.ios_deployment_target || '16.5' }}
+      variants: ${{ needs.prep.outputs.variants_json }}

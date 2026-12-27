@@ -8,12 +8,20 @@ on:
       llvm_tag:
         required: false
         default: ''
+      variants:
+        required: false
+        default: 'slim,full'
+        type: choice
+        options:
+          - 'slim,full'
+          - 'slim'
+          - 'full'
       ios_sdk_name:
         required: false
         default: 'iPhoneOS16.5.sdk'
       ios_deployment_target:
         required: false
-        default: '16.5'
+        default: '14.0'
 
 concurrency:
   group: llvm-ios-release
@@ -24,6 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
+      variants_json: ${{ steps.v.outputs.json }}
     steps:
       - id: pick
         run: |
@@ -39,6 +48,13 @@ jobs:
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "Resolved tag: $TAG"
 
+      - id: v
+        run: |
+          RAW="${{ inputs.variants || 'slim,full' }}"
+          JSON=$(python3 -c 'import sys,json; print(json.dumps(sys.argv[1].split(",")))' "$RAW")
+          echo "json=$JSON" >> $GITHUB_OUTPUT
+          echo "variants=$JSON"
+
   build:
     needs: resolve
     uses: ./.github/workflows/llvm-ios-common.yml
@@ -48,3 +64,4 @@ jobs:
       build_type: "MinSizeRel"
       ios_sdk_name: ${{ inputs.ios_sdk_name || 'iPhoneOS16.5.sdk' }}
       ios_deployment_target: ${{ inputs.ios_deployment_target || '16.5' }}
+      variants: ${{ needs.resolve.outputs.variants_json }}

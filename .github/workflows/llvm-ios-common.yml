@@ -4,30 +4,40 @@ on:
   workflow_call:
     inputs:
       llvm_ref:
+        description: 'LLVM git ref (branch/tag/commit)'
         required: true
         type: string
       artifact_prefix:
+        description: 'Artifact name prefix'
         required: true
         type: string
       build_type:
+        description: 'CMake build type'
         required: false
         type: string
         default: MinSizeRel
       ios_sdk_name:
+        description: 'iOS SDK directory name'
         required: false
         type: string
         default: iPhoneOS16.5.sdk
       ios_deployment_target:
+        description: 'iOS deployment target'
         required: false
         type: string
-        default: '16.5'
+        default: '14.0'
+      variants:
+        description: 'JSON array of variants, e.g. ["slim","full"]'
+        required: false
+        type: string
+        default: '["slim","full"]'
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        variant: [ slim, full ]
+        variant: ${{ fromJson(inputs.variants) }}
     runs-on: macos-14
     timeout-minutes: 360
 
@@ -45,22 +55,26 @@ jobs:
 
     - name: Set variant config
       run: |
-        if [ "$VARIANT" = "slim" ]; then
-          {
-            echo "ENABLE_PROJECTS=clang;lld"
-            echo "NINJA_TARGETS=clang lld llvm-ar llvm-ranlib llvm-strip llvm-objcopy llvm-nm llvm-size llvm-strings llvm-readelf llvm-addr2line llvm-objdump llvm-dwarfdump llvm-cov llvm-profdata llvm-symbolizer llvm-config"
-            echo "INCLUDE_RUNTIMES=false"
-          } >> $GITHUB_ENV
-        elif [ "$VARIANT" = "full" ]; then
-          {
-            echo "ENABLE_PROJECTS=clang;clang-tools-extra;lld;mlir;polly"
-            echo "NINJA_TARGETS=clang clang++ lld llvm-ar llvm-ranlib llvm-strip llvm-objcopy llvm-objdump llvm-nm llvm-size llvm-strings llvm-readelf llvm-addr2line llvm-dwarfdump llvm-cov llvm-profdata llvm-symbolizer llvm-config llvm-dis llvm-as llvm-link llvm-lto llvm-lto2 opt llc lli mlir-opt mlir-translate"
-            echo "INCLUDE_RUNTIMES=true"
-          } >> $GITHUB_ENV
-        else
-          echo "Unknown variant: $VARIANT"
-          exit 1
-        fi
+        case "$VARIANT" in
+          slim)
+            {
+              echo "ENABLE_PROJECTS=clang;lld"
+              echo "NINJA_TARGETS=clang lld llvm-ar llvm-ranlib llvm-strip llvm-objcopy llvm-nm llvm-size llvm-strings llvm-readelf llvm-addr2line llvm-objdump llvm-dwarfdump llvm-cov llvm-profdata llvm-symbolizer llvm-config"
+              echo "INCLUDE_RUNTIMES=false"
+            } >> $GITHUB_ENV
+            ;;
+          full)
+            {
+              echo "ENABLE_PROJECTS=clang;clang-tools-extra;lld;mlir;polly"
+              echo "NINJA_TARGETS=clang lld llvm-ar llvm-ranlib llvm-strip llvm-objcopy llvm-objdump llvm-nm llvm-size llvm-strings llvm-readelf llvm-addr2line llvm-dwarfdump llvm-cov llvm-profdata llvm-symbolizer llvm-config llvm-dis llvm-as llvm-link llvm-lto llvm-lto2 opt llc lli mlir-opt mlir-translate"
+              echo "INCLUDE_RUNTIMES=true"
+            } >> $GITHUB_ENV
+            ;;
+          *)
+            echo "Unknown variant: $VARIANT"
+            exit 1
+            ;;
+        esac
 
     - name: Clone iOS SDK
       run: |
@@ -185,7 +199,6 @@ jobs:
       run: |
         PREFIX=package/var/jb/usr
         mkdir -p $PREFIX/lib/llvm-main/bin \
-                 $PREFIX/lib/llvm-main/include/c++/v1 \
                  $PREFIX/lib/llvm-main/lib \
                  $PREFIX/include/c++/v1 \
                  $PREFIX/lib/clang
@@ -194,6 +207,7 @@ jobs:
         cp build-native/bin/llvm-config $PREFIX/lib/llvm-main/bin/llvm-config
 
         if [ "$VARIANT" = "full" ]; then
+          mkdir -p $PREFIX/lib/llvm-main/include/c++/v1
           cp -r build-runtimes/include/c++/v1/* $PREFIX/include/c++/v1/
           cp -r build-runtimes/include/c++/v1/* $PREFIX/lib/llvm-main/include/c++/v1/
           for lib in libc++ libc++abi libunwind; do
