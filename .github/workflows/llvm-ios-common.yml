@@ -1,0 +1,221 @@
+name: LLVM for iOS Common (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      llvm_ref:
+        required: true
+        type: string
+      artifact_prefix:
+        required: true
+        type: string
+      build_type:
+        required: false
+        type: string
+        default: MinSizeRel
+      ios_sdk_name:
+        required: false
+        type: string
+        default: iPhoneOS16.5.sdk
+      ios_deployment_target:
+        required: false
+        type: string
+        default: '16.5'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ slim, full ]
+    runs-on: macos-14
+    timeout-minutes: 360
+
+    env:
+      LLVM_REF: ${{ inputs.llvm_ref }}
+      ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
+      BUILD_TYPE: ${{ inputs.build_type }}
+      IOS_SDK_NAME: ${{ inputs.ios_sdk_name }}
+      IOS_DEPLOYMENT_TARGET: ${{ inputs.ios_deployment_target }}
+      VARIANT: ${{ matrix.variant }}
+
+    steps:
+    - name: Checkout workflow repo
+      uses: actions/checkout@v4
+
+    - name: Set variant config
+      run: |
+        if [ "$VARIANT" = "slim" ]; then
+          {
+            echo "ENABLE_PROJECTS=clang;lld"
+            echo "NINJA_TARGETS=clang lld llvm-ar llvm-ranlib llvm-strip llvm-objcopy llvm-nm llvm-size llvm-strings llvm-readelf llvm-addr2line llvm-objdump llvm-dwarfdump llvm-cov llvm-profdata llvm-symbolizer llvm-config"
+            echo "INCLUDE_RUNTIMES=false"
+          } >> $GITHUB_ENV
+        elif [ "$VARIANT" = "full" ]; then
+          {
+            echo "ENABLE_PROJECTS=clang;clang-tools-extra;lld;mlir;polly"
+            echo "NINJA_TARGETS=clang clang++ lld llvm-ar llvm-ranlib llvm-strip llvm-objcopy llvm-objdump llvm-nm llvm-size llvm-strings llvm-readelf llvm-addr2line llvm-dwarfdump llvm-cov llvm-profdata llvm-symbolizer llvm-config llvm-dis llvm-as llvm-link llvm-lto llvm-lto2 opt llc lli mlir-opt mlir-translate"
+            echo "INCLUDE_RUNTIMES=true"
+          } >> $GITHUB_ENV
+        else
+          echo "Unknown variant: $VARIANT"
+          exit 1
+        fi
+
+    - name: Clone iOS SDK
+      run: |
+        git clone --depth 1 https://github.com/xybp888/iOS-SDKs.git
+        echo "IOS_SDKROOT=$(pwd)/iOS-SDKs/${IOS_SDK_NAME}" >> $GITHUB_ENV
+        test -d "$IOS_SDKROOT" || { echo "SDK not found: $IOS_SDKROOT"; exit 1; }
+
+    - name: Clone LLVM
+      run: |
+        git clone --depth 1 --branch "${LLVM_REF}" https://github.com/llvm/llvm-project.git
+        cd llvm-project
+        echo "LLVM_COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
+        echo "LLVM_SRC=$(pwd)" >> $GITHUB_ENV
+        echo "Resolved ${LLVM_REF} -> ${LLVM_COMMIT}"
+
+    - name: Cache native tablegen tools
+      uses: actions/cache@v4
+      with:
+        path: build-native/bin
+        key: native-tools-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-${{ runner.os }}
+
+    - name: Build Native Tools
+      run: |
+        MACOS_SDK=$(xcrun --sdk macosx --show-sdk-path)
+        mkdir -p build-native && cd build-native
+        cmake -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_SYSROOT="$MACOS_SDK" \
+          -DLLVM_TARGETS_TO_BUILD="AArch64" \
+          -DLLVM_ENABLE_PROJECTS="clang;lld" \
+          -DLLVM_INCLUDE_TESTS=OFF \
+          -DLLVM_INCLUDE_EXAMPLES=OFF \
+          -DLLVM_INCLUDE_BENCHMARKS=OFF \
+          -DLLVM_INCLUDE_DOCS=OFF \
+          "$LLVM_SRC/llvm"
+        ninja llvm-tblgen clang-tblgen llvm-config
+
+    - name: Write iOS toolchain file
+      run: |
+        cat > ios.toolchain.cmake << 'EOF'
+        set(CMAKE_SYSTEM_NAME Darwin)
+        set(CMAKE_SYSTEM_PROCESSOR arm64)
+        set(CMAKE_CROSSCOMPILING ON)
+        set(CMAKE_OSX_SYSROOT "$ENV{IOS_SDKROOT}")
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "$ENV{IOS_DEPLOYMENT_TARGET}")
+        set(CMAKE_OSX_ARCHITECTURES arm64)
+        set(CMAKE_C_COMPILER /usr/bin/clang)
+        set(CMAKE_CXX_COMPILER /usr/bin/clang++)
+        set(CMAKE_ASM_COMPILER /usr/bin/clang)
+        set(CMAKE_C_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
+        set(CMAKE_CXX_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
+        set(CMAKE_ASM_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
+        set(CMAKE_C_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -miphoneos-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}" CACHE STRING "" FORCE)
+        set(CMAKE_CXX_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -miphoneos-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET} -stdlib=libc++" CACHE STRING "" FORCE)
+        set(CMAKE_ASM_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -miphoneos-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}" CACHE STRING "" FORCE)
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+        set(CMAKE_FIND_ROOT_PATH "$ENV{IOS_SDKROOT}")
+        set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+        set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+        set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+        EOF
+
+    - name: Build LLVM Tools for iOS (static)
+      run: |
+        mkdir -p build-ios && cd build-ios
+        cmake -G Ninja \
+          -DCMAKE_TOOLCHAIN_FILE=../ios.toolchain.cmake \
+          -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+          -DBUILD_SHARED_LIBS=OFF \
+          -DLLVM_BUILD_LLVM_DYLIB=OFF \
+          -DLLVM_LINK_LLVM_DYLIB=OFF \
+          -DLLVM_HOST_TRIPLE=arm64-apple-ios${IOS_DEPLOYMENT_TARGET} \
+          -DLLVM_DEFAULT_TARGET_TRIPLE=arm64-apple-ios${IOS_DEPLOYMENT_TARGET} \
+          -DLLVM_TARGET_ARCH=AArch64 \
+          -DLLVM_TABLEGEN="$GITHUB_WORKSPACE/build-native/bin/llvm-tblgen" \
+          -DCLANG_TABLEGEN="$GITHUB_WORKSPACE/build-native/bin/clang-tblgen" \
+          -DLLVM_CONFIG_PATH="$GITHUB_WORKSPACE/build-native/bin/llvm-config" \
+          -DLLVM_USE_HOST_TOOLS=ON \
+          -DLLVM_ENABLE_PROJECTS="${ENABLE_PROJECTS}" \
+          -DLLVM_TARGETS_TO_BUILD="AArch64" \
+          -DLLVM_INCLUDE_TESTS=OFF \
+          -DLLVM_INCLUDE_EXAMPLES=OFF \
+          -DLLVM_INCLUDE_BENCHMARKS=OFF \
+          -DLLVM_INCLUDE_DOCS=OFF \
+          -DLLVM_ENABLE_ZLIB=OFF \
+          -DLLVM_ENABLE_ZSTD=OFF \
+          -DLLVM_ENABLE_TERMINFO=OFF \
+          -DCMAKE_C_COMPILER_WORKS=ON \
+          -DCMAKE_CXX_COMPILER_WORKS=ON \
+          -DHAVE_LIBRT=0 \
+          "$LLVM_SRC/llvm"
+
+        ninja ${NINJA_TARGETS}
+
+    - name: Build Runtimes for iOS (static only)
+      if: env.INCLUDE_RUNTIMES == 'true'
+      run: |
+        mkdir -p build-runtimes && cd build-runtimes
+        cmake -G Ninja \
+          -DCMAKE_TOOLCHAIN_FILE=../ios.toolchain.cmake \
+          -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+          -DLLVM_ENABLE_RUNTIMES="compiler-rt;libcxx;libcxxabi;libunwind" \
+          -DLLVM_ENABLE_PROJECTS="" \
+          -DLLVM_ENABLE_LIBCXX=ON \
+          -DLIBCXX_ENABLE_SHARED=OFF \
+          -DLIBCXX_ENABLE_STATIC=ON \
+          -DLIBCXXABI_ENABLE_SHARED=OFF \
+          -DLIBCXXABI_ENABLE_STATIC=ON \
+          -DLIBUNWIND_ENABLE_SHARED=OFF \
+          -DLIBUNWIND_ENABLE_STATIC=ON \
+          -DCOMPILER_RT_ENABLE_IOS=ON \
+          -DCOMPILER_RT_BUILD_SANITIZERS=OFF \
+          -DCOMPILER_RT_BUILD_XRAY=OFF \
+          -DCOMPILER_RT_BUILD_LIBFUZZER=OFF \
+          -DCOMPILER_RT_BUILD_PROFILE=OFF \
+          -DCOMPILER_RT_BUILD_BUILTINS=ON \
+          -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+          "$LLVM_SRC/runtimes"
+        ninja
+
+    - name: Install development headers & libs
+      run: |
+        PREFIX=package/var/jb/usr
+        mkdir -p $PREFIX/lib/llvm-main/bin \
+                 $PREFIX/lib/llvm-main/include/c++/v1 \
+                 $PREFIX/lib/llvm-main/lib \
+                 $PREFIX/include/c++/v1 \
+                 $PREFIX/lib/clang
+
+        cp -a build-ios/bin/* $PREFIX/lib/llvm-main/bin/ 2>/dev/null || true
+        cp build-native/bin/llvm-config $PREFIX/lib/llvm-main/bin/llvm-config
+
+        if [ "$VARIANT" = "full" ]; then
+          cp -r build-runtimes/include/c++/v1/* $PREFIX/include/c++/v1/
+          cp -r build-runtimes/include/c++/v1/* $PREFIX/lib/llvm-main/include/c++/v1/
+          for lib in libc++ libc++abi libunwind; do
+            cp build-runtimes/lib/${lib}.a $PREFIX/lib/
+            cp build-runtimes/lib/${lib}.a $PREFIX/lib/llvm-main/lib/ 2>/dev/null || true
+          done
+          if [ -d build-runtimes/lib/clang ]; then
+            cp -r build-runtimes/lib/clang/* $PREFIX/lib/clang/
+          fi
+        fi
+
+        echo "${LLVM_REF} ${LLVM_COMMIT} variant=${VARIANT}" > $PREFIX/lib/llvm-main/VERSION
+
+    - name: Package
+      run: |
+        OUT="${ARTIFACT_PREFIX}-${VARIANT}-${LLVM_COMMIT}.tar.gz"
+        tar -czf "$OUT" -C package .
+        ls -lh "$OUT"
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.ARTIFACT_PREFIX }}-${{ env.VARIANT }}-${{ env.LLVM_COMMIT }}
+        path: ${{ env.ARTIFACT_PREFIX }}-${{ env.VARIANT }}-${{ env.LLVM_COMMIT }}.tar.gz
+        retention-days: 30

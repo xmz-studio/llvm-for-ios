@@ -1,0 +1,24 @@
+name: LLVM for iOS (latest main)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/llvm-ios-*.yml'
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: llvm-ios-main
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/llvm-ios-common.yml
+    with:
+      llvm_ref: "main"
+      artifact_prefix: "llvm-ios-main"
+      build_type: "MinSizeRel"
+      ios_sdk_name: "iPhoneOS16.5.sdk"
+      ios_deployment_target: "16.5"
