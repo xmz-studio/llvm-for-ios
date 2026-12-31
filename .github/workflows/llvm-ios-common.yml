@@ -76,10 +76,20 @@ jobs:
             ;;
         esac
 
-    - name: Clone iOS SDK
+    - name: Prepare iOS SDK
       run: |
-        git clone --depth 1 https://github.com/xybp888/iOS-SDKs.git
-        echo "IOS_SDKROOT=$(pwd)/iOS-SDKs/${IOS_SDK_NAME}" >> $GITHUB_ENV
+        if [ "${IOS_SDK_NAME}" = "iPhoneOS16.5.sdk" ]; then
+          echo "Using theos SDK tarball for ${IOS_SDK_NAME}"
+          SDK_URL="https://github.com/theos/sdks/releases/download/master-146e41f/${IOS_SDK_NAME}.tar.xz"
+          curl -fL --retry 3 -o sdk.tar.xz "$SDK_URL"
+          mkdir -p sdk
+          tar -xJf sdk.tar.xz -C sdk
+          echo "IOS_SDKROOT=$(pwd)/sdk/${IOS_SDK_NAME}" >> $GITHUB_ENV
+        else
+          echo "Using xybp888/iOS-SDKs for ${IOS_SDK_NAME}"
+          git clone --depth 1 https://github.com/xybp888/iOS-SDKs.git
+          echo "IOS_SDKROOT=$(pwd)/iOS-SDKs/${IOS_SDK_NAME}" >> $GITHUB_ENV
+        fi
         test -d "$IOS_SDKROOT" || { echo "SDK not found: $IOS_SDKROOT"; exit 1; }
 
     - name: Clone LLVM
