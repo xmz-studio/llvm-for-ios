@@ -129,9 +129,6 @@ jobs:
           native-tools-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-
           native-tools-${{ env.LLVM_REF }}-
 
-    # 注意：这里用 restore-only，保存放在 job 末尾用 actions/cache/save。
-    # 原因：actions/cache 的 post 步骤只在 job 成功时才跑，编译失败（如 runtimes
-    # 编译中断）时前面几个小时的 ccache 会全部丢掉。用 save + if: always() 兜住。
     - name: Restore ccache
       id: ccache-restore
       uses: actions/cache/restore@v4
@@ -188,9 +185,9 @@ jobs:
         set(CMAKE_C_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
         set(CMAKE_CXX_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
         set(CMAKE_ASM_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
-        set(CMAKE_C_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -miphoneos-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}" CACHE STRING "" FORCE)
-        set(CMAKE_CXX_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -miphoneos-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET} -stdlib=libc++" CACHE STRING "" FORCE)
-        set(CMAKE_ASM_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -miphoneos-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}" CACHE STRING "" FORCE)
+        set(CMAKE_C_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT}" CACHE STRING "" FORCE)
+        set(CMAKE_CXX_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -stdlib=libc++" CACHE STRING "" FORCE)
+        set(CMAKE_ASM_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT}" CACHE STRING "" FORCE)
         set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
         set(CMAKE_FIND_ROOT_PATH "$ENV{IOS_SDKROOT}")
         set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
@@ -253,6 +250,9 @@ jobs:
           -DCOMPILER_RT_BUILD_XRAY=OFF \
           -DCOMPILER_RT_BUILD_LIBFUZZER=OFF \
           -DCOMPILER_RT_BUILD_PROFILE=OFF \
+          -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF \
+          -DCOMPILER_RT_BUILD_MEMPROF=OFF \
+          -DCOMPILER_RT_BUILD_COPYPROF=OFF \
           -DCOMPILER_RT_BUILD_BUILTINS=ON \
           -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
           -DCOMPILER_RT_BUILD_ORC=OFF \
@@ -302,14 +302,6 @@ jobs:
       run: |
         ccache -s || true
 
-    # 关键：actions/cache@v4 的 post 保存步骤只在 job 成功时才执行。
-    # 上一轮 full 变体在 runtimes 编译中途失败（exit 1），前面 1.5 小时编出来的
-    # ccache 全部丢失（日志里 0 条 "Cache saved with key"，而 slim 那条有 2 条）。
-    # 所以这里改用 actions/cache/save + if: always()，把已成功编译的部分保住。
-    #
-    # 配套：restore 步骤已改成 actions/cache/restore（带 id），
-    # 用它输出的 cache-hit / cache-primary-key 避免重复保存和 key 漂移
-    # （官方 save/README.md 的 "Always save cache" 段落就是这么写的）。
     - name: Save ccache
       if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
