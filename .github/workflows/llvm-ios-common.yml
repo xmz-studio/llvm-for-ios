@@ -48,10 +48,28 @@ jobs:
       IOS_SDK_NAME: ${{ inputs.ios_sdk_name }}
       IOS_DEPLOYMENT_TARGET: ${{ inputs.ios_deployment_target }}
       VARIANT: ${{ matrix.variant }}
+      NINJA_JOBS: ${{ vars.NINJA_JOBS || '0' }}
+      CCACHE_MAXSIZE: ${{ vars.CCACHE_MAXSIZE || '4G' }}
 
     steps:
     - name: Checkout workflow repo
       uses: actions/checkout@v4
+
+    - name: Detect core count
+      run: |
+        CORES=$(sysctl -n hw.ncpu)
+        MEM_GB=$(($(sysctl -n hw.memsize) / 1024 / 1024 / 1024))
+        echo "cores=$CORES mem=${MEM_GB}G"
+        if [ "${NINJA_JOBS}" != "0" ] && [ -n "${NINJA_JOBS}" ]; then
+          JOBS="${NINJA_JOBS}"
+        else
+          JOBS=$(( CORES ))
+          MAX_BY_MEM=$(( MEM_GB * 2 / 3 * 2 / 3 ))
+          [ "$JOBS" -gt "$MAX_BY_MEM" ] && JOBS="$MAX_BY_MEM"
+          [ "$JOBS" -lt 1 ] && JOBS=1
+        fi
+        echo "Using -j${JOBS} (cores=${CORES}, mem=${MEM_GB}G)"
+        echo "JOBS=${JOBS}" >> $GITHUB_ENV
 
     - name: Set variant config
       run: |
@@ -105,7 +123,31 @@ jobs:
       uses: actions/cache@v4
       with:
         path: build-native/bin
-        key: native-tools-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-${{ runner.os }}
+        key: native-tools-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-${{ runner.os }}-v2
+        restore-keys: |
+          native-tools-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-
+          native-tools-${{ env.LLVM_REF }}-
+
+    - name: Cache ccache
+      uses: actions/cache@v4
+      with:
+        path: ~/.ccache
+        key: ccache-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-${{ env.IOS_SDK_NAME }}-${{ env.IOS_DEPLOYMENT_TARGET }}-${{ env.BUILD_TYPE }}-${{ runner.os }}
+        restore-keys: |
+          ccache-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-${{ env.IOS_SDK_NAME }}-${{ env.IOS_DEPLOYMENT_TARGET }}-
+          ccache-${{ env.LLVM_REF }}-${{ env.IOS_SDK_NAME }}-
+          ccache-${{ env.LLVM_REF }}-
+          ccache-
+
+    - name: Install ccache
+      run: |
+        brew list ccache >/dev/null 2>&1 || brew install ccache
+        ccache --version | head -2
+        ccache --set-config=compiler_check=content
+        ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime
+        ccache --set-config=max_size=${CCACHE_MAXSIZE}
+        ccache --set-config=cache_dir=${HOME}/.ccache
+        ccache -z
 
     - name: Build Native Tools
       run: |
@@ -120,8 +162,10 @@ jobs:
           -DLLVM_INCLUDE_EXAMPLES=OFF \
           -DLLVM_INCLUDE_BENCHMARKS=OFF \
           -DLLVM_INCLUDE_DOCS=OFF \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
           "$LLVM_SRC/llvm"
-        ninja llvm-tblgen clang-tblgen llvm-config
+        ninja -j "${JOBS}" llvm-tblgen clang-tblgen llvm-config
 
     - name: Write iOS toolchain file
       run: |
@@ -152,6 +196,8 @@ jobs:
       run: |
         mkdir -p build-ios && cd build-ios
         cmake -G Ninja \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
           -DCMAKE_TOOLCHAIN_FILE=../ios.toolchain.cmake \
           -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
           -DBUILD_SHARED_LIBS=OFF \
@@ -177,13 +223,15 @@ jobs:
           -DHAVE_LIBRT=0 \
           "$LLVM_SRC/llvm"
 
-        ninja ${NINJA_TARGETS}
+        ninja -j "${JOBS}" ${NINJA_TARGETS}
 
     - name: Build Runtimes for iOS (static only)
       if: env.INCLUDE_RUNTIMES == 'true'
       run: |
         mkdir -p build-runtimes && cd build-runtimes
         cmake -G Ninja \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
           -DCMAKE_TOOLCHAIN_FILE=../ios.toolchain.cmake \
           -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
           -DLLVM_ENABLE_RUNTIMES="compiler-rt;libcxx;libcxxabi;libunwind" \
@@ -205,7 +253,7 @@ jobs:
           -DDARWIN_iossim_ARCHS=arm64 \
           -DDARWIN_ios_ARCHS=arm64 \
           "$LLVM_SRC/runtimes"
-        ninja
+        ninja -j "${JOBS}"
 
     - name: Install development headers & libs
       run: |
@@ -241,6 +289,11 @@ jobs:
         fi
 
         echo "${LLVM_REF} ${LLVM_COMMIT} variant=${VARIANT}" > $PREFIX/lib/llvm-main/VERSION
+
+    - name: ccache statistics
+      if: always()
+      run: |
+        ccache -s || true
 
     - name: Package
       run: |
