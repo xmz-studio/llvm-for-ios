@@ -88,9 +88,10 @@ jobs:
           echo "IOS_SDKROOT=${IOS_SDKROOT}" >> $GITHUB_ENV
         else
           git clone --depth 1 https://github.com/xybp888/iOS-SDKs.git
-          echo "IOS_SDKROOT=$(pwd)/iOS-SDKs/${IOS_SDK_NAME}" >> $GITHUB_ENV
+          export IOS_SDKROOT="$(pwd)/iOS-SDKs/${IOS_SDK_NAME}"
+          echo "IOS_SDKROOT=${IOS_SDKROOT}" >> $GITHUB_ENV
         fi
-        [ -d "$IOS_SDKROOT" ] || { echo "SDK not found: $IOS_SDKROOT"; exit 1; }
+        [ -d "${IOS_SDKROOT}" ] || { echo "SDK not found: ${IOS_SDKROOT}"; exit 1; }
 
     - name: Clone LLVM
       run: |
@@ -162,7 +163,6 @@ jobs:
           -DLLVM_TABLEGEN="$GITHUB_WORKSPACE/build-native/bin/llvm-tblgen" \
           -DCLANG_TABLEGEN="$GITHUB_WORKSPACE/build-native/bin/clang-tblgen" \
           -DLLVM_CONFIG_PATH="$GITHUB_WORKSPACE/build-native/bin/llvm-config" \
-          -DLLVM_USE_HOST_TOOLS=ON \
           -DLLVM_ENABLE_PROJECTS="${ENABLE_PROJECTS}" \
           -DLLVM_TARGETS_TO_BUILD="AArch64" \
           -DLLVM_INCLUDE_TESTS=OFF \
@@ -187,7 +187,6 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE=../ios.toolchain.cmake \
           -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
           -DLLVM_ENABLE_RUNTIMES="compiler-rt;libcxx;libcxxabi;libunwind" \
-          -DLLVM_ENABLE_PROJECTS="" \
           -DLLVM_ENABLE_LIBCXX=ON \
           -DLIBCXX_ENABLE_SHARED=OFF \
           -DLIBCXX_ENABLE_STATIC=ON \
@@ -202,11 +201,15 @@ jobs:
           -DCOMPILER_RT_BUILD_PROFILE=OFF \
           -DCOMPILER_RT_BUILD_BUILTINS=ON \
           -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+          -DDARWIN_osx_ARCHS=arm64 \
+          -DDARWIN_iossim_ARCHS=arm64 \
+          -DDARWIN_ios_ARCHS=arm64 \
           "$LLVM_SRC/runtimes"
         ninja
 
     - name: Install development headers & libs
       run: |
+        set -euo pipefail
         PREFIX=package/var/jb/usr
         mkdir -p $PREFIX/lib/llvm-main/bin \
                  $PREFIX/lib/llvm-main/lib \
@@ -215,14 +218,22 @@ jobs:
 
         cp -a build-ios/bin/* $PREFIX/lib/llvm-main/bin/ 2>/dev/null || true
         cp build-native/bin/llvm-config $PREFIX/lib/llvm-main/bin/llvm-config
+        ls -1 $PREFIX/lib/llvm-main/bin | sort
+        [ -n "$(ls -A $PREFIX/lib/llvm-main/bin)" ] || { echo "build-ios/bin is empty"; exit 1; }
 
         if [ "$VARIANT" = "full" ]; then
+          [ -d build-runtimes/include/c++/v1 ] || { echo "missing libc++ headers"; exit 1; }
           mkdir -p $PREFIX/lib/llvm-main/include/c++/v1
           cp -r build-runtimes/include/c++/v1/* $PREFIX/include/c++/v1/
           cp -r build-runtimes/include/c++/v1/* $PREFIX/lib/llvm-main/include/c++/v1/
           for lib in libc++ libc++abi libunwind; do
-            cp build-runtimes/lib/${lib}.a $PREFIX/lib/
-            cp build-runtimes/lib/${lib}.a $PREFIX/lib/llvm-main/lib/ 2>/dev/null || true
+            src=""
+            for cand in build-runtimes/lib/${lib}.a build-runtimes/lib/*/${lib}.a; do
+              [ -f "$cand" ] && { src="$cand"; break; }
+            done
+            [ -n "$src" ] || { echo "missing runtime library: ${lib}.a"; find build-runtimes -name '*.a' | head -50; exit 1; }
+            cp "$src" $PREFIX/lib/
+            cp "$src" $PREFIX/lib/llvm-main/lib/
           done
           if [ -d build-runtimes/lib/clang ]; then
             cp -r build-runtimes/lib/clang/* $PREFIX/lib/clang/
