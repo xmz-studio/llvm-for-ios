@@ -79,7 +79,7 @@ jobs:
     - name: Prepare iOS SDK
       run: |
         if [ "${IOS_SDK_NAME}" = "iPhoneOS16.5.sdk" ]; then
-          curl -fL --retry 3 -o iPhoneOS16.5.sdk "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"
+          wget -nv "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"
           mkdir -p sdk
           tar -xJf iPhoneOS16.5.sdk.tar.xz -C sdk
           echo "IOS_SDKROOT=$(pwd)/sdk/iPhoneOS16.5.sdk" >> $GITHUB_ENV
