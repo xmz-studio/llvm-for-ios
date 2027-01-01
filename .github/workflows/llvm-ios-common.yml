@@ -249,6 +249,7 @@ jobs:
           -DCOMPILER_RT_BUILD_PROFILE=OFF \
           -DCOMPILER_RT_BUILD_BUILTINS=ON \
           -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+          -DCOMPILER_RT_BUILD_ORC=OFF \
           -DDARWIN_osx_ARCHS=arm64 \
           -DDARWIN_iossim_ARCHS=arm64 \
           -DDARWIN_ios_ARCHS=arm64 \
