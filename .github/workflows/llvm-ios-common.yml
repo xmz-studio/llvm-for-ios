@@ -120,10 +120,24 @@ jobs:
         echo "LLVM_SRC=$(pwd)" >> $GITHUB_ENV
         echo "Resolved ${LLVM_REF} -> ${LLVM_COMMIT}"
 
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
         LLVM_VER=""
         for f in cmake/Modules/LLVMVersion.cmake llvm/CMakeLists.txt; do
           [ -f "$f" ] || continue
-          LLVM_VER=$(sed -n 's/^[[:space:]]*set(LLVM_VERSION_MAJOR[[:space:]]\+\([0-9][0-9]*\)[[:space:]]*).*/\1/p' "$f" | head -1)
+          LLVM_VER=$(awk '$1=="set(LLVM_VERSION_MAJOR" {n=$2; sub(/\)$/, "", n); if (n ~ /^[0-9]+$/) {print n; exit}}' "$f")
           [ -n "$LLVM_VER" ] && { echo "found LLVM_VERSION_MAJOR=${LLVM_VER} in $f"; break; }
         done
         if [ -z "$LLVM_VER" ]; then
@@ -147,6 +161,9 @@ jobs:
           native-tools-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-
           native-tools-${{ env.LLVM_REF }}-
 
+    
+    
+    
     - name: Restore ccache
       id: ccache-restore
       uses: actions/cache/restore@v4
@@ -203,6 +220,17 @@ jobs:
         set(CMAKE_C_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
         set(CMAKE_CXX_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
         set(CMAKE_ASM_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
         set(CMAKE_C_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT}" CACHE STRING "" FORCE)
         set(CMAKE_CXX_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -stdlib=libc++" CACHE STRING "" FORCE)
         set(CMAKE_ASM_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT}" CACHE STRING "" FORCE)
@@ -283,19 +311,40 @@ jobs:
     - name: Install development headers & libs
       run: |
         set -euo pipefail
+        
+        
+        
+        
+        
+        
+        
+        
         PREFIX=package/var/jb/usr
+        
+        
         [ -n "${LLVM_DIR_NAME:-}" ] || { echo "LLVM_DIR_NAME not set (Clone LLVM step should set it)"; exit 1; }
         [ -n "${LLVM_MAJOR:-}" ] || { echo "LLVM_MAJOR not set"; exit 1; }
         echo "installing into ${LLVM_DIR_NAME} (major=${LLVM_MAJOR})"
         LLVM_DIR="$PREFIX/lib/${LLVM_DIR_NAME}"
         mkdir -p "$LLVM_DIR/bin" "$LLVM_DIR/lib" "$LLVM_DIR/include" "$PREFIX/bin"
+
+        
         cp -a build-ios/bin/* "$LLVM_DIR/bin/" 2>/dev/null || true
+        
+        
+        
+        
+        
+        
         if [ ! -x "$LLVM_DIR/bin/llvm-config" ]; then
           echo "WARNING: build-ios did not produce llvm-config, falling back to macOS host binary"
           cp build-native/bin/llvm-config "$LLVM_DIR/bin/llvm-config"
         fi
         ls -1 "$LLVM_DIR/bin" | sort
         [ -n "$(ls -A "$LLVM_DIR/bin")" ] || { echo "build-ios/bin is empty"; exit 1; }
+
+        
+        
         python3 - <<'PYEOF'
         import struct, sys, glob
         bad = []
@@ -325,10 +374,13 @@ jobs:
         print("all binaries in bin/ are non-macOS")
         PYEOF
 
+        
+        
         if [ -d build-ios/lib ] && ls build-ios/lib/*.a >/dev/null 2>&1; then
           cp -a build-ios/lib/*.a "$LLVM_DIR/lib/"
         fi
 
+        
         if [ "$VARIANT" = "full" ]; then
           [ -d build-runtimes/include/c++/v1 ] || { echo "missing libc++ headers"; exit 1; }
           mkdir -p "$LLVM_DIR/include/c++/v1"
@@ -343,17 +395,23 @@ jobs:
           done
         fi
 
+        
+        
+        
         if [ -d build-runtimes/lib/clang ]; then
           mkdir -p "$PREFIX/lib/clang"
           cp -r build-runtimes/lib/clang/* "$PREFIX/lib/clang/"
         fi
 
+        
+        
+        
         for f in "$LLVM_DIR"/bin/*; do
           [ -f "$f" ] && [ -x "$f" ] || continue
           b=$(basename "$f")
           case "$b" in
-            *-"${LLVM_MAJOR}") link="$b" ;;
-            *)                  link="${b}-${LLVM_MAJOR}" ;;
+            *-"${LLVM_MAJOR}") link="$b" ;;          
+            *)                  link="${b}-${LLVM_MAJOR}" ;;  
           esac
           ln -sf "../lib/${LLVM_DIR_NAME}/bin/${b}" "$PREFIX/bin/${link}"
         done
@@ -365,6 +423,14 @@ jobs:
       run: |
         ccache -s || true
 
+    
+    
+    
+    
+    
+    
+    
+    
     - name: Save ccache
       if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
@@ -389,13 +455,18 @@ jobs:
     - name: Sign Mach-O binaries with ldid
       run: |
         set -euo pipefail
+        
         ENS="$GITHUB_WORKSPACE/ens.xml"
         [ -f "$ENS" ] || { echo "missing $ENS"; exit 1; }
         echo "ens: $ENS ($(wc -c < "$ENS") bytes)"
 
+        
+        
+        
         signed=0
         skipped=0
         while IFS= read -r -d '' f; do
+          
           if [ -L "$f" ]; then skipped=$((skipped+1)); continue; fi
           if file -b "$f" | grep -q "Mach-O"; then
             ldid -M -S"$ENS" "$f"
@@ -407,6 +478,7 @@ jobs:
         echo "signed=${signed} skipped=${skipped}"
         [ "$signed" -gt 0 ] || { echo "no Mach-O file was signed"; exit 1; }
 
+        
         python3 - <<'PYEOF'
         import struct, subprocess, sys
         out = subprocess.run(["find", "package", "-type", "f"],
