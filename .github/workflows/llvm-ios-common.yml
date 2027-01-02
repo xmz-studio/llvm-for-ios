@@ -115,17 +115,27 @@ jobs:
       run: |
         git clone --depth 1 --branch "${LLVM_REF}" https://github.com/llvm/llvm-project.git
         cd llvm-project
-        echo "LLVM_COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
+        LLVM_COMMIT=$(git rev-parse HEAD)
+        echo "LLVM_COMMIT=${LLVM_COMMIT}" >> $GITHUB_ENV
         echo "LLVM_SRC=$(pwd)" >> $GITHUB_ENV
         echo "Resolved ${LLVM_REF} -> ${LLVM_COMMIT}"
 
-        # 安装目录名要和 Debian/procursus 的 llvm-<major> 对齐（参照 llvm-16 的包布局），
-        # 不是写死的 llvm-main。版本号从源码里取，main 分支就是下一个主版本。
-        LLVM_VER=$(sed -n 's/^set(LLVM_VERSION_MAJOR \([0-9][0-9]*\))/\1/p' llvm/CMakeLists.txt | head -1)
-        [ -n "${LLVM_VER}" ] || { echo "cannot detect LLVM_VERSION_MAJOR"; exit 1; }
+        LLVM_VER=""
+        for f in cmake/Modules/LLVMVersion.cmake llvm/CMakeLists.txt; do
+          [ -f "$f" ] || continue
+          LLVM_VER=$(sed -n 's/^[[:space:]]*set(LLVM_VERSION_MAJOR[[:space:]]\+\([0-9][0-9]*\)[[:space:]]*).*/\1/p' "$f" | head -1)
+          [ -n "$LLVM_VER" ] && { echo "found LLVM_VERSION_MAJOR=${LLVM_VER} in $f"; break; }
+        done
+        if [ -z "$LLVM_VER" ]; then
+          echo "cannot detect LLVM_VERSION_MAJOR, dumping candidates:"
+          for f in cmake/Modules/LLVMVersion.cmake llvm/CMakeLists.txt; do
+            [ -f "$f" ] && { echo "--- $f"; grep -n "VERSION_MAJOR" "$f" | head -5; }
+          done
+          exit 1
+        fi
         echo "LLVM_MAJOR=${LLVM_VER}" >> $GITHUB_ENV
         echo "LLVM_DIR_NAME=llvm-${LLVM_VER}" >> $GITHUB_ENV
-        echo "LLVM major version: ${LLVM_VER} -> ${LLVM_DIR_NAME}"
+        echo "LLVM major version: ${LLVM_VER} -> llvm-${LLVM_VER}"
 
     - name: Restore native tablegen tools
       id: native-restore
@@ -137,9 +147,6 @@ jobs:
           native-tools-${{ env.LLVM_REF }}-${{ env.LLVM_COMMIT }}-
           native-tools-${{ env.LLVM_REF }}-
 
-    # 注意：这里用 restore-only，保存放在 job 末尾用 actions/cache/save。
-    # 原因：actions/cache 的 post 步骤只在 job 成功时才跑，编译失败（如 runtimes
-    # 编译中断）时前面几个小时的 ccache 会全部丢掉。用 save + if: always() 兜住。
     - name: Restore ccache
       id: ccache-restore
       uses: actions/cache/restore@v4
@@ -196,17 +203,6 @@ jobs:
         set(CMAKE_C_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
         set(CMAKE_CXX_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
         set(CMAKE_ASM_COMPILER_TARGET arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET})
-        # 注意：这里故意不写 -miphoneos-version-min=<ver>。
-        # 部署版本已经包含在 -target arm64-apple-ios<ver> 里，两者等价
-        # （实测 -dM 输出 __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ 相同）。
-        # 不写的理由：compiler-rt 的 Darwin 分支会给某些 *.osx 目标加
-        #   -mmacosx-version-min=<SANITIZER_MIN_OSX_VERSION>
-        # 而 clang 认为 -mmacosx-version-min 与 -miphoneos-version-min 互斥，直接报
-        #   error: invalid argument '-mmacosx-version-min=...' not allowed with
-        #          '-miphoneos-version-min=...'
-        # 去掉 -miphoneos-version-min 后，那种组合只会退化成一条
-        #   warning: overriding '-mmacosx-version-min=...' option with '-target ...'
-        # 不再打断编译。这是彻底消除这类失败的根因，而不是逐个关 runtime 开关。
         set(CMAKE_C_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT}" CACHE STRING "" FORCE)
         set(CMAKE_CXX_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT} -stdlib=libc++" CACHE STRING "" FORCE)
         set(CMAKE_ASM_FLAGS "-target arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET} -isysroot $ENV{IOS_SDKROOT}" CACHE STRING "" FORCE)
@@ -287,35 +283,19 @@ jobs:
     - name: Install development headers & libs
       run: |
         set -euo pipefail
-        # 布局对齐 Debian/procursus 的 llvm-16 包（apt.procurs.us/dists/1800）：
-        #   var/jb/usr/lib/llvm-16/{bin,lib,include,share}
-        # 目录名用主版本号 llvm-<major>（llvm-16），不是写死的 llvm-main。
-        # 之前有两个重复点，这次都去掉了：
-        #   1) 同一批 .a 同时放 var/jb/usr/lib/ 和 lib/llvm-*/lib/  -> 只保留 llvm-*/lib/
-        #   2) libc++ 头同时放 var/jb/usr/include/c++/v1 和
-        #      lib/llvm-*/include/c++/v1                          -> 只保留 llvm-*/include/c++/v1
-        #      （官方 llvm-16 也只有 llvm-16/include/c++/v1，没有 usr/include/c++）
         PREFIX=package/var/jb/usr
+        [ -n "${LLVM_DIR_NAME:-}" ] || { echo "LLVM_DIR_NAME not set (Clone LLVM step should set it)"; exit 1; }
+        [ -n "${LLVM_MAJOR:-}" ] || { echo "LLVM_MAJOR not set"; exit 1; }
+        echo "installing into ${LLVM_DIR_NAME} (major=${LLVM_MAJOR})"
         LLVM_DIR="$PREFIX/lib/${LLVM_DIR_NAME}"
         mkdir -p "$LLVM_DIR/bin" "$LLVM_DIR/lib" "$LLVM_DIR/include" "$PREFIX/bin"
-
-        # ---- bin ----
         cp -a build-ios/bin/* "$LLVM_DIR/bin/" 2>/dev/null || true
-        # 注意：不要再 cp build-native/bin/llvm-config 覆盖了！
-        # build-native 是 macOS(arm64-macos) 的 target，那个 llvm-config 的
-        # LC_BUILD_VERSION platform=1(macOS)，塞进 iOS 包里跑不起来；
-        # build-ios 已经自己编出 iOS 的 llvm-config（日志 "Linking CXX executable
-        # bin/llvm-config"）。只有 build-ios 没产出时，才退回去用 native 的，
-        # 并明确警告出来。
         if [ ! -x "$LLVM_DIR/bin/llvm-config" ]; then
           echo "WARNING: build-ios did not produce llvm-config, falling back to macOS host binary"
           cp build-native/bin/llvm-config "$LLVM_DIR/bin/llvm-config"
         fi
         ls -1 "$LLVM_DIR/bin" | sort
         [ -n "$(ls -A "$LLVM_DIR/bin")" ] || { echo "build-ios/bin is empty"; exit 1; }
-
-        # 守门：bin 里不能混进 macOS 二进制（以前 llvm-config 就是这么混进来的）。
-        # LC_BUILD_VERSION(0x32) 的 platform: 1=macOS 2=iOS。
         python3 - <<'PYEOF'
         import struct, sys, glob
         bad = []
@@ -345,13 +325,10 @@ jobs:
         print("all binaries in bin/ are non-macOS")
         PYEOF
 
-        # ---- lib ----
-        # LLVM 静态库（llvm-16-dev 的 libLLVM*.a 就在 llvm-16/lib/ 下）
         if [ -d build-ios/lib ] && ls build-ios/lib/*.a >/dev/null 2>&1; then
           cp -a build-ios/lib/*.a "$LLVM_DIR/lib/"
         fi
 
-        # ---- runtimes (libc++ / libc++abi / libunwind) ----
         if [ "$VARIANT" = "full" ]; then
           [ -d build-runtimes/include/c++/v1 ] || { echo "missing libc++ headers"; exit 1; }
           mkdir -p "$LLVM_DIR/include/c++/v1"
@@ -366,23 +343,17 @@ jobs:
           done
         fi
 
-        # ---- compiler-rt builtins: 放到 clang 的 resource dir ----
-        # 官方包不含 repo 里的 lib/clang，但 clang 找 builtins 就靠 resource dir；
-        # 这里保持原样（低风险），只是不再往 usr/lib/clang 再复制一份。
         if [ -d build-runtimes/lib/clang ]; then
           mkdir -p "$PREFIX/lib/clang"
           cp -r build-runtimes/lib/clang/* "$PREFIX/lib/clang/"
         fi
 
-        # ---- 顶层 usr/bin 的 llvm-<major> 符号链接（对齐 llvm-16 的 /var/jb/usr/bin/*-16）----
-        # 官方是 var/jb/usr/bin/llvm-ar-16 -> ../lib/llvm-16/bin/llvm-ar。
-        # 注意 clang 系列本身已带版本后缀（bin/clang-23），不要再叠一次变成 clang-23-23。
         for f in "$LLVM_DIR"/bin/*; do
           [ -f "$f" ] && [ -x "$f" ] || continue
           b=$(basename "$f")
           case "$b" in
-            *-"${LLVM_MAJOR}") link="$b" ;;          # clang-23 之类，保持原名
-            *)                  link="${b}-${LLVM_MAJOR}" ;;  # llvm-ar -> llvm-ar-23
+            *-"${LLVM_MAJOR}") link="$b" ;;
+            *)                  link="${b}-${LLVM_MAJOR}" ;;
           esac
           ln -sf "../lib/${LLVM_DIR_NAME}/bin/${b}" "$PREFIX/bin/${link}"
         done
@@ -394,14 +365,6 @@ jobs:
       run: |
         ccache -s || true
 
-    # 关键：actions/cache@v4 的 post 保存步骤只在 job 成功时才执行。
-    # 上一轮 full 变体在 runtimes 编译中途失败（exit 1），前面 1.5 小时编出来的
-    # ccache 全部丢失（日志里 0 条 "Cache saved with key"，而 slim 那条有 2 条）。
-    # 所以这里改用 actions/cache/save + if: always()，把已成功编译的部分保住。
-    #
-    # 配套：restore 步骤已改成 actions/cache/restore（带 id），
-    # 用它输出的 cache-hit / cache-primary-key 避免重复保存和 key 漂移
-    # （官方 save/README.md 的 "Always save cache" 段落就是这么写的）。
     - name: Save ccache
       if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
@@ -426,18 +389,13 @@ jobs:
     - name: Sign Mach-O binaries with ldid
       run: |
         set -euo pipefail
-        # ens.xml 在仓库根目录，actions/checkout 已经把它放到 $GITHUB_WORKSPACE/ens.xml
         ENS="$GITHUB_WORKSPACE/ens.xml"
         [ -f "$ENS" ] || { echo "missing $ENS"; exit 1; }
         echo "ens: $ENS ($(wc -c < "$ENS") bytes)"
 
-        # 只对 Mach-O 文件签名（静态库 .a 是 ar 归档，没有 code signature 概念；
-        # 脚本、.h、.td 之类也不能签）。
-        # 用 file(1) 判断，避免把 .a 和文本文件也送进 ldid。
         signed=0
         skipped=0
         while IFS= read -r -d '' f; do
-          # 符号链接只签目标，跳过链接本身
           if [ -L "$f" ]; then skipped=$((skipped+1)); continue; fi
           if file -b "$f" | grep -q "Mach-O"; then
             ldid -M -S"$ENS" "$f"
@@ -449,7 +407,6 @@ jobs:
         echo "signed=${signed} skipped=${skipped}"
         [ "$signed" -gt 0 ] || { echo "no Mach-O file was signed"; exit 1; }
 
-        # 校验签名确实写进去了（LC_CODE_SIGNATURE == 0x1d）
         python3 - <<'PYEOF'
         import struct, subprocess, sys
         out = subprocess.run(["find", "package", "-type", "f"],
